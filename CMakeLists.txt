@@ -14,11 +14,11 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
 
 project(CoucurrentCpp LANGUAGES CXX)
 
-option(USE_CHACHE ON)
+option(USE_CACHE "Enable sccache or ccache" ON)
 option(USE_SYSTEM_DEPS
     "Prefer system benchmark/googletest/absl packages on non-MSVC toolchains" ON)
 
-if(USE_CHACHE)
+if(USE_CACHE)
     find_program(SCCACHE_EXECUTABLE NAMES sccache)
     if(SCCACHE_EXECUTABLE)
         set(CMAKE_CXX_COMPILER_LAUNCHER "${SCCACHE_EXECUTABLE}")
@@ -230,6 +230,10 @@ if(NOT MSVC)
 endif()
 
 
+if(MSVC OR WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
 if(MSVC)
     target_compile_options(CoucurrentCpp PRIVATE /W4 /Zc:preprocessor)
 else()
@@ -242,6 +246,23 @@ endif()
 
 find_package(Threads REQUIRED)
 
+option(BENCH_COUNT_ALLOCS
+    "Replace the global allocator to report heap volume/count (disturbs timing)" OFF)
+
+# Preset name used in benchmark/bench_logs/<date>-<preset>-<profile>-BENCH.md.
+# CMake does not export the active preset name, so the build-tree name is a
+# stable stand-in; override with -DBENCH_PRESET_NAME=<name>.
+get_filename_component(_bench_preset_default "${CMAKE_BINARY_DIR}" NAME)
+set(BENCH_PRESET_NAME "${_bench_preset_default}" CACHE STRING
+    "Name used in benchmark report filenames")
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" _bench_python)
+else()
+    set(_bench_python "python")
+endif()
+
 add_executable(ConcurrentBench benchmark/benchmark.cpp)
 target_include_directories(ConcurrentBench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -252,12 +273,25 @@ target_link_libraries(ConcurrentBench PRIVATE
     benchmark::benchmark
     Threads::Threads
 )
+target_compile_definitions(ConcurrentBench PRIVATE
+    BENCH_COUNT_ALLOCS=$<BOOL:${BENCH_COUNT_ALLOCS}>
+    "BENCH_PRESET_NAME=\"${BENCH_PRESET_NAME}\""
+    "BENCH_REPORT_SCRIPT=\"${CMAKE_CURRENT_SOURCE_DIR}/scripts/benchmark_report.py\""
+    "BENCH_PYTHON=\"${_bench_python}\"")
+target_compile_features(ConcurrentBench PRIVATE cxx_std_20)
 
 if(NOT MSVC)
     target_compile_options(ConcurrentBench PRIVATE -Wall -Wextra)
     target_link_libraries(ConcurrentBench PRIVATE atomic)
+    # Emits benchmark.cpp.su for the static peak-stack report.  MSVC has no
+    # equivalent, so the report script reports "n/a" there.
+    target_compile_options(ConcurrentBench PRIVATE -fstack-usage)
 else()
     target_compile_options(ConcurrentBench PRIVATE /W4 /Zc:preprocessor)
+    target_compile_definitions(ConcurrentBench PRIVATE 
+        _AMD64_=1 
+        _M_X64=100
+    )
 endif()
 
 

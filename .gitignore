@@ -27,3 +27,4 @@ meson.native.ini
 
 # Single-file zipapp output
 scripts/dist/
+benchmark/bench_logs/

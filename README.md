@@ -58,6 +58,10 @@ This a pure C++ 20 implementation for serval concurrent containers: forward list
   - [x] GCC
   - [x] MSVC
 - [x] no-ninja generator support?(Maybe for Visual Studio Generator)
+- [ ] Sanitizer:
+  - [ ] ASan
+  - [ ] UBSan
+  - [ ] TSan
 
 ## Other
 

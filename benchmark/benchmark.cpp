@@ -27,36 +27,257 @@
  *  - `SetItemsProcessed` is called once per worker with that worker's own item
  *    count; google/benchmark sums the per-thread values and divides by the
  *    wall-clock time to produce a global items/s rate.
- *  - Extra statistics (`min`/`max`/`range`/`iqr`) are attached to every
- *    benchmark.  p90/p99 are intentionally not registered: with the default
- *    nine repetitions they would all collapse to the maximum.
+ *  - Statistics attached to every benchmark: min/max (also BCET/WCET as
+ *    empirical bounds), range, IQR, P50, P95, P99, jitter, and a two-sided
+ *    95% confidence interval.  P95 needs >= 20 repetitions and P99 >= 100;
+ *    with fewer samples those values are reported as "n/a" instead of a
+ *    meaningless maximum.  `--profile=full` runs 100 repetitions, the default
+ *    `--profile=quick` runs 9.
+ *  - Process peak RSS is printed at exit (`GetProcessMemoryInfo` on Windows,
+ *    `VmHWM` on Linux) and each benchmark reports its own RSS growth.
+ *  - `BENCH_COUNT_ALLOCS=1` replaces the global allocator and registers a
+ *    MemoryManager, adding `allocs_per_iter` / `max_bytes_used` /
+ *    `total_allocated_bytes` / `net_heap_growth` to the JSON.  It is off by
+ *    default because the counters disturb timing.
+ *  - Cache/branch PMU counters are not collected here: google/benchmark only
+ *    exposes `--benchmark_perf_counters` on Linux with libpfm.  That flag is
+ *    the intended hook; this harness does not add a Windows ETW/PCM dependency.
  */
 
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
 #include <atomic>
+#include <benchmark/benchmark_api.h>
+#include <benchmark/registration.h>
+#include <benchmark/reporter.h>
+#include <benchmark/state.h>
+#include <benchmark/statistics.h>
+#include <benchmark/types.h>
+#include <benchmark/utils.h>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iomanip>
 #include <ios>
 #include <iostream>
+#include <libloaderapi.h>
 #include <memory>
+#include <minwindef.h>
+#include <numeric>
 #include <optional>
+#include <processthreadsapi.h>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
+#include <winnt.h>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <psapi.h>
+#endif
 
 #include "common/alias.hpp"
 #include "stacks/elimi_backoff_stack.hpp"
 #include "stacks/lockfree_stack.hpp"
 #include "stacks/mutex_stack.hpp"
 
-/// @todo [x] Standardize namecase of constant with CONSTANT_CASE
+
+// ── Optional heap accounting ────────────────────────────────────────────────
+// Enabled with -DBENCH_COUNT_ALLOCS=1.  It replaces the global allocator, so
+// it is off by default; when off, no MemoryManager is registered and normal
+// benchmark timing is untouched.  When on, every allocation pays an atomic
+// RMW, which is why it must not stay enabled for timing runs.
+#ifndef BENCH_COUNT_ALLOCS
+#define BENCH_COUNT_ALLOCS 0
+#endif
+
+#if BENCH_COUNT_ALLOCS
+namespace alloc_stats {
+std::atomic<i64> alloc_count{0};
+std::atomic<i64> alloc_bytes{0};
+std::atomic<i64> free_count{0};
+std::atomic<i64> free_bytes{0};
+std::atomic<i64> live_bytes{0};
+std::atomic<i64> peak_bytes{0};
+
+auto reset() -> void {
+	alloc_count.store(0, memorder::relaxed);
+	alloc_bytes.store(0, memorder::relaxed);
+	free_count.store(0, memorder::relaxed);
+	free_bytes.store(0, memorder::relaxed);
+	live_bytes.store(0, memorder::relaxed);
+	peak_bytes.store(0, memorder::relaxed);
+}
+
+auto note_alloc(size_t n) -> void {
+	alloc_count.fetch_add(1, memorder::relaxed);
+	alloc_bytes.fetch_add(static_cast<i64>(n), memorder::relaxed);
+	const auto live =
+		live_bytes.fetch_add(static_cast<i64>(n), memorder::relaxed) +
+		static_cast<i64>(n);
+	auto peak = peak_bytes.load(memorder::relaxed);
+	while (live > peak &&
+		   !peak_bytes.compare_exchange_weak(peak, live, memorder::relaxed)) {
+	}
+}
+
+auto note_free(size_t n) -> void {
+	free_count.fetch_add(1, memorder::relaxed);
+	free_bytes.fetch_add(static_cast<i64>(n), memorder::relaxed);
+	live_bytes.fetch_sub(static_cast<i64>(n), memorder::relaxed);
+}
+} // namespace alloc_stats
+
+// Header in front of every block: `raw` is the malloc pointer (needed for
+// aligned allocations, where the user pointer is offset) and `size` lets an
+// unsized delete still account for bytes.  alignas(max_align_t) keeps the user
+// pointer suitably aligned for non-aligned new.
+struct alignas(std::max_align_t) AllocHeader {
+	void *raw;
+	size_t size;
+};
+
+auto operator new(size_t size) -> void * {
+	constexpr auto header_size = sizeof(AllocHeader);
+	if (size > std::numeric_limits<size_t>::max() - header_size) {
+		throw std::bad_alloc{};
+	}
+	auto *raw = static_cast<std::byte *>(std::malloc(header_size + size));
+	if (raw == nullptr) {
+		throw std::bad_alloc{};
+	}
+	::new (raw) AllocHeader{raw, size};
+	alloc_stats::note_alloc(size);
+	return raw + header_size;
+}
+
+auto operator new[](size_t size) -> void * { return ::operator new(size); }
+
+auto operator new(size_t size, const std::nothrow_t &) noexcept -> void * {
+	try {
+		return ::operator new(size);
+	} catch (...) {
+		return nullptr;
+	}
+}
+
+auto operator new[](size_t size, const std::nothrow_t &nt) noexcept
+	-> void * {
+	return ::operator new(size, nt);
+}
+
+auto operator new(size_t size, std::align_val_t align) -> void * {
+	const auto a = static_cast<size_t>(align);
+	if (a == 0 || (a & (a - 1)) != 0) {
+		throw std::bad_alloc{};
+	}
+	constexpr auto header_size = sizeof(AllocHeader);
+	constexpr auto max_size = std::numeric_limits<size_t>::max();
+	if (a > max_size - header_size) {
+		throw std::bad_alloc{};
+	}
+	const auto overhead = header_size + a - 1;
+	if (size > max_size - overhead) {
+		throw std::bad_alloc{};
+	}
+	const auto total = overhead + size;
+	auto *raw = static_cast<std::byte *>(std::malloc(total));
+	if (raw == nullptr) {
+		throw std::bad_alloc{};
+	}
+	auto *candidate = raw + header_size;
+	const auto address = reinterpret_cast<uintptr>(candidate);
+	if (address > std::numeric_limits<uintptr>::max() - (a - 1)) {
+		std::free(raw);
+		throw std::bad_alloc{};
+	}
+	auto *aligned = reinterpret_cast<std::byte *>(
+		(address + a - 1) & ~(static_cast<uintptr>(a) - 1));
+	auto *header = reinterpret_cast<AllocHeader *>(aligned - header_size);
+	::new (header) AllocHeader{raw, size};
+	alloc_stats::note_alloc(size);
+	return aligned;
+}
+
+auto operator new[](size_t size, std::align_val_t align) -> void * {
+	return ::operator new(size, align);
+}
+
+auto operator new(size_t size, std::align_val_t align,
+				  const std::nothrow_t &) noexcept -> void * {
+	try {
+		return ::operator new(size, align);
+	} catch (...) {
+		return nullptr;
+	}
+}
+
+auto operator new[](size_t size, std::align_val_t align,
+					const std::nothrow_t &nt) noexcept -> void * {
+	return ::operator new(size, align, nt);
+}
+
+auto operator delete(void *p) noexcept -> void {
+	if (p == nullptr) {
+		return;
+	}
+	// `p` is not an element of an AllocHeader array, so recover the header
+	// with byte arithmetic instead of `static_cast<AllocHeader *>(p) - 1`.
+	auto *header = reinterpret_cast<AllocHeader *>(static_cast<std::byte *>(p) -
+												   sizeof(AllocHeader));
+	alloc_stats::note_free(header->size);
+	void *raw = header->raw;
+	std::free(raw);
+}
+
+auto operator delete[](void *p) noexcept -> void { ::operator delete(p); }
+
+auto operator delete(void *p, size_t) noexcept -> void {
+	::operator delete(p);
+}
+
+auto operator delete[](void *p, size_t) noexcept -> void {
+	::operator delete[](p);
+}
+
+auto operator delete(void *p, std::align_val_t) noexcept -> void {
+	::operator delete(p);
+}
+
+auto operator delete[](void *p, std::align_val_t) noexcept -> void {
+	::operator delete[](p);
+}
+
+auto operator delete(void *p, size_t, std::align_val_t) noexcept -> void {
+	::operator delete(p);
+}
+
+auto operator delete[](void *p, size_t, std::align_val_t) noexcept
+	-> void {
+	::operator delete[](p);
+}
+
+auto operator delete(void *p, const std::nothrow_t &) noexcept -> void {
+	::operator delete(p);
+}
+
+auto operator delete[](void *p, const std::nothrow_t &) noexcept -> void {
+	::operator delete[](p);
+}
+#endif // BENCH_COUNT_ALLOCS
 
 namespace {
 
@@ -80,6 +301,14 @@ using EmiSlot128 = concur::ElimiBackoffStack<int, 64, 128>;
 using EmiCapacity256 = concur::ElimiBackoffStack<int, 256, 64>;
 using EmiCapacity1024 = concur::ElimiBackoffStack<int, 1024, 64>;
 
+// Samples below each threshold are not meaningful: a nearest-rank P95 needs at
+// least 20 repetitions and a P99 at least 100.  `NOT_ENOUGH_SAMPLES` is
+// returned instead of a value; the compact reporter prints "n/a" for it.
+constexpr std::size_t P50_MIN_SAMPLES = 2;
+constexpr std::size_t P95_MIN_SAMPLES = 20;
+constexpr std::size_t P99_MIN_SAMPLES = 100;
+constexpr double NOT_ENOUGH_SAMPLES = -1.0;
+
 auto stat_min(const vec<double> &v) -> double {
 	return v.empty() ? 0.0 : *rngs::min_element(v);
 }
@@ -96,20 +325,209 @@ auto stat_range(const vec<double> &v) -> double {
 	return *hi - *lo;
 }
 
-auto stat_percentile(const vec<double> &v, double p) -> double {
+auto sample_mean(const vec<double> &v) -> double {
 	if (v.empty()) {
 		return 0.0;
+	}
+	return std::accumulate(v.begin(), v.end(), 0.0) /
+		   static_cast<double>(v.size());
+}
+
+auto sample_stddev(const vec<double> &v) -> double {
+	if (v.size() < 2) {
+		return 0.0;
+	}
+	const double mean = sample_mean(v);
+	double acc = 0.0;
+	for (const double x : v) {
+		const double d = x - mean;
+		acc += d * d;
+	}
+	return std::sqrt(acc / static_cast<double>(v.size() - 1));
+}
+
+auto stat_percentile(const vec<double> &v, double p, std::size_t min_samples)
+	-> double {
+	if (v.size() < min_samples) {
+		return NOT_ENOUGH_SAMPLES;
 	}
 	auto sorted = v;
 	rngs::sort(sorted);
 	const auto n = static_cast<double>(sorted.size());
-	const auto rank = static_cast<std::size_t>(
-		std::ceil(p * n) < 1.0 ? 0 : std::ceil(p * n) - 1);
+	const auto rank = static_cast<std::size_t>(std::ceil(p * n) - 1);
 	return sorted[std::min(rank, sorted.size() - 1)];
 }
 
+auto stat_p50(const vec<double> &v) -> double {
+	return stat_percentile(v, 0.50, P50_MIN_SAMPLES);
+}
+
+auto stat_p95(const vec<double> &v) -> double {
+	return stat_percentile(v, 0.95, P95_MIN_SAMPLES);
+}
+
+auto stat_p99(const vec<double> &v) -> double {
+	return stat_percentile(v, 0.99, P99_MIN_SAMPLES);
+}
+
 auto stat_iqr(const vec<double> &v) -> double {
-	return stat_percentile(v, 0.75) - stat_percentile(v, 0.25);
+	const double q3 = stat_percentile(v, 0.75, 4);
+	const double q1 = stat_percentile(v, 0.25, 4);
+	return (q1 < 0.0 || q3 < 0.0) ? NOT_ENOUGH_SAMPLES : q3 - q1;
+}
+
+// Empirical BCET/WCET: the fastest/slowest repetition, not a static bound.
+auto stat_bcet(const vec<double> &v) -> double { return stat_min(v); }
+auto stat_wcet(const vec<double> &v) -> double { return stat_max(v); }
+
+// Relative jitter as a fraction (0.10 == 10%); registered as kPercentage.
+auto stat_jitter(const vec<double> &v) -> double {
+	if (v.size() < 2) {
+		return 0.0;
+	}
+	const auto [lo, hi] = rngs::minmax_element(v);
+	const double mean = sample_mean(v);
+	return mean != 0.0 ? (*hi - *lo) / mean : 0.0;
+}
+
+/// Two-sided 95% t critical value for `df` degrees of freedom.
+auto t_critical_95(std::size_t df) -> double {
+	static constexpr double table[] = {
+		12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+		2.201,	2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+		2.080,	2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+	};
+	if (df == 0) {
+		return 0.0;
+	}
+	if (df <= 30) {
+		return table[df - 1];
+	}
+	// Conservative values: use the critical value at the smallest df of each
+	// bucket so the interval is never narrower than 95%.
+	if (df <= 40) {
+		return 2.040; // t(31)  = 2.0395
+	}
+	if (df <= 60) {
+		return 2.020; // t(41)  = 2.0195
+	}
+	if (df <= 80) {
+		return 2.000; // t(61)  = 1.9996
+	}
+	if (df <= 100) {
+		return 1.990; // t(81)  = 1.9897
+	}
+	if (df <= 120) {
+		return 1.984; // t(101) = 1.9835
+	}
+	if (df <= 200) {
+		return 1.980; // t(121) = 1.9799
+	}
+	if (df <= 500) {
+		return 1.972; // t(201) = 1.9719
+	}
+	return 1.965; // t(501) = 1.9647
+}
+
+auto ci95_margin(const vec<double> &v) -> double {
+	if (v.size() < 2) {
+		return NOT_ENOUGH_SAMPLES;
+	}
+	return t_critical_95(v.size() - 1) * sample_stddev(v) /
+		   std::sqrt(static_cast<double>(v.size()));
+}
+
+auto stat_ci95_low(const vec<double> &v) -> double {
+	const double margin = ci95_margin(v);
+	return margin < 0.0 ? NOT_ENOUGH_SAMPLES : sample_mean(v) - margin;
+}
+
+auto stat_ci95_high(const vec<double> &v) -> double {
+	const double margin = ci95_margin(v);
+	return margin < 0.0 ? NOT_ENOUGH_SAMPLES : sample_mean(v) + margin;
+}
+
+// ── Process RSS (peak RSS is process-wide, not per-benchmark) ──────────────
+#ifdef _WIN32
+using GetProcessMemoryInfoFn = BOOL(WINAPI *)(HANDLE, PPROCESS_MEMORY_COUNTERS,
+											  DWORD);
+
+auto get_process_memory_info(PROCESS_MEMORY_COUNTERS &pmc) -> bool {
+	static const auto fn = []() -> GetProcessMemoryInfoFn {
+		auto load = [](HMODULE module,
+					   const char *name) -> GetProcessMemoryInfoFn {
+			union {
+				FARPROC raw;
+				GetProcessMemoryInfoFn typed;
+			} cast{};
+			cast.raw =
+				module != nullptr ? GetProcAddress(module, name) : nullptr;
+			return cast.typed;
+		};
+		if (auto *kernel = GetModuleHandleA("kernel32.dll")) {
+			if (auto typed = load(kernel, "K32GetProcessMemoryInfo")) {
+				return typed;
+			}
+		}
+		if (auto *psapi = LoadLibraryA("psapi.dll")) {
+			if (auto typed = load(psapi, "GetProcessMemoryInfo")) {
+				return typed;
+			}
+		}
+		return nullptr;
+	}();
+	return fn != nullptr && fn(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0;
+}
+#endif
+
+auto process_rss_kb() -> i64 {
+#ifdef _WIN32
+	PROCESS_MEMORY_COUNTERS pmc{};
+	return get_process_memory_info(pmc)
+			   ? static_cast<long>(pmc.WorkingSetSize / 1024)
+			   : -1;
+#elif defined(__linux__)
+	std::ifstream status("/proc/self/status");
+	std::string line;
+	while (std::getline(status, line)) {
+		if (line.starts_with("VmRSS:")) {
+			std::istringstream iss(line);
+			std::string key;
+			std::string unit;
+			long kb = 0;
+			iss >> key >> kb >> unit;
+			return kb;
+		}
+	}
+	return -1;
+#else
+	return -1;
+#endif
+}
+
+auto process_peak_rss_kb() -> i64 {
+#ifdef _WIN32
+	PROCESS_MEMORY_COUNTERS pmc{};
+	return get_process_memory_info(pmc)
+			   ? static_cast<long>(pmc.PeakWorkingSetSize / 1024)
+			   : -1;
+#elif defined(__linux__)
+	std::ifstream status("/proc/self/status");
+	std::string line;
+	while (std::getline(status, line)) {
+		if (line.starts_with("VmHWM:")) {
+			std::istringstream iss(line);
+			std::string key;
+			std::string unit;
+			long kb = 0;
+			iss >> key >> kb >> unit;
+			return kb;
+		}
+	}
+	return -1;
+#else
+	return -1;
+#endif
 }
 
 auto add_extra_stats(::benchmark::Benchmark *b) -> void {
@@ -117,6 +535,14 @@ auto add_extra_stats(::benchmark::Benchmark *b) -> void {
 	b->ComputeStatistics("max", &stat_max);
 	b->ComputeStatistics("range", &stat_range);
 	b->ComputeStatistics("iqr", &stat_iqr);
+	b->ComputeStatistics("p50", &stat_p50);
+	b->ComputeStatistics("p95", &stat_p95);
+	b->ComputeStatistics("p99", &stat_p99);
+	b->ComputeStatistics("bcet", &stat_bcet);
+	b->ComputeStatistics("wcet", &stat_wcet);
+	b->ComputeStatistics("jitter", &stat_jitter, benchmark::kPercentage);
+	b->ComputeStatistics("ci95_low", &stat_ci95_low);
+	b->ComputeStatistics("ci95_high", &stat_ci95_high);
 }
 
 /// @brief Shared stack + lifetime handshake for the multi-threaded benchmarks.
@@ -142,6 +568,7 @@ template <typename Stack> struct Shared {
 	atomic::i64 push_retries{0};
 	atomic::i64 pop_retries{0};
 	int nthreads = 0;
+	i64 rss_kb{-1};
 
 	auto acquire(int tid, int threads, size_t prefill) -> Stack * {
 		if (tid == 0) {
@@ -166,11 +593,20 @@ template <typename Stack> struct Shared {
 		return p;
 	}
 
-	auto release(int tid) -> void {
+	auto release(int tid, benchmark::State &state) -> void {
 		if (tid == 0) {
 			while (done.load(memorder::acquire) < nthreads - 1) {
 				std::this_thread::yield();
 			}
+			rss_kb = process_rss_kb();
+			if (rss_kb >= 0) {
+				state.counters["rss_kb"] = static_cast<double>(rss_kb);
+			}
+			// Static footprint of the stack object.  LockFreeStack reserves one
+			// cache-line-padded slot per capacity entry (~1 MiB at 16384), which
+			// explains the large difference from MutexStack's committed pages.
+			state.counters["stack_bytes"] =
+				static_cast<double>(sizeof(Stack));
 			ptr.store(nullptr, memorder::release);
 			owned.reset();
 		} else {
@@ -198,9 +634,17 @@ template <typename Stack> auto push_single(benchmark::State &state) -> void {
 	}
 	const auto total_ops =
 		static_cast<double>(state.iterations()) * static_cast<double>(ops);
+	// Single-threaded push()/pop() retry internally a bounded number of times,
+	// so `failed` counts failed *operations*, not outer retry attempts.  The
+	// multi-threaded scenarios count outer retries instead.
 	state.counters["push_retries"] = static_cast<double>(failed);
 	state.counters["fail_rate"] =
 		total_ops > 0.0 ? static_cast<double>(failed) / total_ops : 0.0;
+	const i64 rss_kb = process_rss_kb();
+	if (rss_kb >= 0) {
+		state.counters["rss_kb"] = static_cast<double>(rss_kb);
+	}
+	state.counters["stack_bytes"] = static_cast<double>(sizeof(Stack));
 	state.SetItemsProcessed(state.iterations() * static_cast<i64>(ops));
 }
 
@@ -227,9 +671,16 @@ template <typename Stack> auto pop_single(benchmark::State &state) -> void {
 	}
 	const auto total_ops =
 		static_cast<double>(state.iterations()) * static_cast<double>(ops);
+	// Single-threaded push()/pop() retry internally a bounded number of times,
+	// so `empty` counts failed *operations*, not outer retry attempts.
 	state.counters["pop_retries"] = static_cast<double>(empty);
 	state.counters["fail_rate"] =
 		total_ops > 0.0 ? static_cast<double>(empty) / total_ops : 0.0;
+	const i64 rss_kb = process_rss_kb();
+	if (rss_kb >= 0) {
+		state.counters["rss_kb"] = static_cast<double>(rss_kb);
+	}
+	state.counters["stack_bytes"] = static_cast<double>(sizeof(Stack));
 	state.SetItemsProcessed(state.iterations() * static_cast<i64>(ops));
 }
 
@@ -267,7 +718,7 @@ template <typename Stack> auto mixed_multi(benchmark::State &state) -> void {
 		shared.push_retries.fetch_add(push_retries, memorder::relaxed);
 	}
 
-	shared.release(tid);
+	shared.release(tid, state);
 	if (tid == 0) {
 		const auto push_retries_v =
 			static_cast<double>(shared.push_retries.load());
@@ -326,7 +777,7 @@ auto producer_consumer(benchmark::State &state) -> void {
 		}
 	}
 
-	shared.release(tid);
+	shared.release(tid, state);
 	if (tid == 0) {
 		const auto push_retries_v =
 			static_cast<double>(shared.push_retries.load());
@@ -389,7 +840,7 @@ auto producer_consumer_prefilled(benchmark::State &state) -> void {
 		}
 	}
 
-	shared.release(tid);
+	shared.release(tid, state);
 	if (tid == 0) {
 		const auto push_retries_v =
 			static_cast<double>(shared.push_retries.load());
@@ -414,6 +865,9 @@ auto producer_consumer_prefilled(benchmark::State &state) -> void {
 /// Imbalanced producer/consumer split: Producers threads push and threads -
 /// Producers threads pop, but both sides perform the same *total* number of
 /// operations.  This forces sustained full/empty pressure without deadlock.
+///
+/// `items/s` counts stack operations (pushes + pops), consistent with the
+/// other scenarios; it is not a producer-consumer transfer rate.
 template <typename Stack, int Producers>
 auto imbalanced(benchmark::State &state) -> void {
 	static_assert(Producers > 0);
@@ -461,7 +915,7 @@ auto imbalanced(benchmark::State &state) -> void {
 		}
 	}
 
-	shared.release(tid);
+	shared.release(tid, state);
 	if (tid == 0) {
 		const auto push_retries_v =
 			static_cast<double>(shared.push_retries.load());
@@ -682,15 +1136,15 @@ BENCHMARK_TEMPLATE(imbalanced, EmiSmall, 4)
 	->UseRealTime()
 	->Apply(add_extra_stats);
 
-/// Compact terminal reporter: one line per benchmark (aggregate mean + CV +
-/// key counters), while the JSONReporter keeps the full repetition/statistics
-/// detail in the output file.
+/// Compact terminal reporter: two lines per benchmark.  The first line has
+/// the aggregate mean plus CPU/throughput/latency/RSS/counters; the second has
+/// the distribution statistics.  The JSONReporter keeps the full detail.
 class CompactReporter : public benchmark::BenchmarkReporter {
 public:
 	auto ReportContext(const Context &) -> bool override {
 		auto &out = GetOutputStream();
-		out << "Benchmark | mean | CV | items/s | push_retries | pop_retries | "
-			   "fail_rate | waits/op\n";
+		out << "Benchmark | mean | CV | items/s | ns/op | CPU ns | CPU util | "
+			   "RSS KB | stack KB | push_retries | pop_retries | fail | waits/op\n";
 		out << "-----------------------------------------------------------\n";
 		return true;
 	}
@@ -721,28 +1175,219 @@ public:
 		}
 
 		const Run *base = mean != nullptr ? mean : &reports.front();
-		if (base == nullptr) {
-			return;
-		}
 
 		auto counter = [&base](const char *name) -> double {
 			const auto it = base->counters.find(name);
 			return it == base->counters.end() ? 0.0 : it->second.value;
 		};
 
+		// kTime statistics are rescaled by google/benchmark;
+		// GetAdjustedRealTime turns them back into "per iteration" values.  The
+		// NOT_ENOUGH_SAMPLES sentinel comes out negative, so the reporter can
+		// print "n/a".
+		auto stat_time = [&reports](const char *name) -> double {
+			for (const auto &run : reports) {
+				if (run.run_type == Run::RT_Aggregate &&
+					run.aggregate_name == name) {
+					return run.GetAdjustedRealTime();
+				}
+			}
+			return -1.0;
+		};
+
+		// kPercentage statistics (jitter) are stored as a fraction and must not
+		// be divided by the iteration count.
+		auto stat_ratio = [&reports](const char *name) -> double {
+			for (const auto &run : reports) {
+				if (run.run_type == Run::RT_Aggregate &&
+					run.aggregate_name == name) {
+					return run.real_accumulated_time;
+				}
+			}
+			return 0.0;
+		};
+
 		auto &out = GetOutputStream();
 		out << std::fixed << std::setprecision(2);
+
+		const double items_per_second = counter("items_per_second");
+		// Equivalent per-operation latency: each worker runs its own operations
+		// serially, so the thread count converts a global rate into ns/op.
+		// imbalanced() gives producers and consumers different workloads, so a
+		// single derived ns/op is not meaningful there.
+		const bool imbalanced =
+			base->run_name.str().find("Imbalanced") != std::string::npos;
+		// With UseManualTime the real-time side covers only the timed region
+		// while CPU time covers the whole iteration, so their ratio is not a
+		// utilisation figure.
+		const bool manual_time =
+			base->run_name.str().find("manual_time") != std::string::npos;
+		const double ns_per_op =
+			!imbalanced && items_per_second > 0.0
+				? static_cast<double>(base->threads) * 1e9 / items_per_second
+				: 0.0;
+		// cpu_accumulated_time and real_accumulated_time are both summed over
+		// worker threads, so their ratio is the average per-thread CPU
+		// utilisation (0..1), not a core count.  Multiply by base->threads if
+		// the number of busy cores is wanted.
+		const double cpu_util =
+			base->real_accumulated_time > 0.0
+				? base->cpu_accumulated_time / base->real_accumulated_time
+				: 0.0;
+
 		out << base->run_name.str() << " | " << base->GetAdjustedRealTime()
 			<< " ns | CV "
 			// `cv` stores the coefficient of variation as a fraction
 			// (0.05 == 5%), so scale it before printing a percentage.
 			<< (cv != nullptr ? cv->real_accumulated_time * 100.0 : 0.0)
-			<< "% | " << counter("items_per_second") / 1e6 << " M/s | "
+			<< "% | " << items_per_second / 1e6 << " M/s | ";
+		if (imbalanced) {
+			out << "n/a";
+		} else {
+			out << ns_per_op;
+		}
+		out << " | " << base->GetAdjustedCPUTime() << " | ";
+		if (manual_time) {
+			out << "n/a";
+		} else {
+			out << cpu_util * 100.0 << "%";
+		}
+		out << " | " << counter("rss_kb") << " | "
+			<< counter("stack_bytes") / 1024.0 << " | "
 			<< counter("push_retries") << " | " << counter("pop_retries")
 			<< " | " << counter("fail_rate") * 100.0 << "% | "
 			<< counter("waits_per_op") << '\n';
+
+		auto print_ns = [&out](double ns) {
+			if (ns < 0.0) {
+				out << "n/a";
+			} else {
+				out << ns;
+			}
+		};
+
+		out << "  stats: p50=";
+		print_ns(stat_time("p50"));
+		out << " p95=";
+		print_ns(stat_time("p95"));
+		out << " p99=";
+		print_ns(stat_time("p99"));
+		out << " ci95=[";
+		print_ns(stat_time("ci95_low"));
+		out << ", ";
+		print_ns(stat_time("ci95_high"));
+		out << "] jitter=" << stat_ratio("jitter") * 100.0 << "% bcet=";
+		print_ns(stat_time("bcet"));
+		out << " wcet=";
+		print_ns(stat_time("wcet"));
+		out << '\n';
 	}
 };
+
+#if BENCH_COUNT_ALLOCS
+/// Feeds the process-wide allocator counters to google/benchmark's memory
+/// measurement pass (16 extra iterations per repetition, outside the timed
+/// loop).  Registered only when BENCH_COUNT_ALLOCS is on.
+class CountingMemoryManager : public benchmark::MemoryManager {
+public:
+	auto Start() -> void override { alloc_stats::reset(); }
+	auto Stop(Result &result) -> void override {
+		result.num_allocs = alloc_stats::alloc_count.load(memorder::relaxed);
+		result.total_allocated_bytes =
+			alloc_stats::alloc_bytes.load(memorder::relaxed);
+		result.max_bytes_used = alloc_stats::peak_bytes.load(memorder::relaxed);
+		result.net_heap_growth =
+			alloc_stats::live_bytes.load(memorder::relaxed);
+	}
+};
+#endif
+
+// ── Markdown report generation ──────────────────────────────────────────────
+#if defined(BENCH_REPORT_SCRIPT)
+constexpr str_vw REPORT_SCRIPT = BENCH_REPORT_SCRIPT;
+#else
+constexpr str_vw REPORT_SCRIPT = "scripts/benchmark_report.py";
+#endif
+
+#if defined(BENCH_PYTHON)
+constexpr str_vw REPORT_PYTHON = BENCH_PYTHON;
+#else
+constexpr str_vw REPORT_PYTHON = "python";
+#endif
+
+#if defined(BENCH_PRESET_NAME)
+constexpr str_vw DEFAULT_PRESET = BENCH_PRESET_NAME;
+#else
+constexpr str_vw DEFAULT_PRESET = "local";
+#endif
+
+/// Filesystem-safe, lower-case form of a preset name.
+auto slugify(str_vw text) -> str {
+	str out;
+	out.reserve(text.size());
+	for (const char raw : text) {
+		const auto c = static_cast<unsigned char>(raw);
+		if (std::isalnum(c) != 0) {
+			out.push_back(static_cast<char>(std::tolower(c)));
+		} else if (!out.empty() && out.back() != '-') {
+			out.push_back('-');
+		}
+	}
+	while (!out.empty() && out.back() == '-') {
+		out.pop_back();
+	}
+	return out.empty() ? str{"local"} : out;
+}
+
+/// Local calendar date as YYYY-MM-DD.
+auto local_date() -> str {
+	const std::time_t now = std::time(nullptr);
+	std::tm local{};
+#if defined(_WIN32)
+	localtime_s(&local, &now);
+#else
+	localtime_r(&now, &local);
+#endif
+	char buffer[16]{};
+	(void)std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &local);
+	return buffer;
+}
+
+/// Run the post-processing script and write
+/// `benchmark/bench_logs/<date>-<preset>-<profile>-BENCH.md`.
+auto run_report(str_vw json_path, str_vw preset, str_vw profile,
+				str_vw exe_path, i64 peak_rss_kb) -> void {
+	const str directory = "benchmark/bench_logs";
+	const str markdown = directory + "/" + local_date() + "-" + slugify(preset) +
+						 "-" + str(profile) + "-BENCH.md";
+	std::error_code ec;
+	std::filesystem::create_directories(directory, ec);
+	if (ec) {
+		std::cerr << "warning: cannot create " << directory << ": "
+				  << ec.message() << '\n';
+		return;
+	}
+	const str inner = "\"" + str(REPORT_PYTHON) + "\" \"" +
+					  str(REPORT_SCRIPT) + "\" --json \"" + str(json_path) +
+					  "\" --markdown \"" + markdown + "\" --preset \"" +
+					  str(preset) + "\" --profile \"" + str(profile) +
+					  "\" --exe \"" + str(exe_path) + "\" --peak-rss " +
+					  std::to_string(peak_rss_kb) + " --quiet";
+	// `cmd /c` strips the outer quotes when the command starts with one, so add
+	// an extra pair around the whole command on Windows.
+#if defined(_WIN32)
+	const str command = "cmd /c \"" + inner + "\"";
+#else
+	const str command = inner;
+#endif
+	const int result = std::system(command.c_str());
+	if (result != 0) {
+		std::cerr << "warning: report generation failed (exit " << result
+				  << ")\n";
+		return;
+	}
+	std::cout << "Report written to " << markdown << '\n';
+}
 
 } // namespace
 // NOLINTEND(bugprone-throwing-static-initialization)
@@ -751,42 +1396,75 @@ auto main(int argc, char **argv) -> int {
 
 	bool has_repetitions = false;
 	bool has_interleaving = false;
-	bool has_min_time = false;
+	bool list_only = false;
 	str out_path = "benchmark_results.json";
+	str profile = "quick";
+	str preset = str(DEFAULT_PRESET);
 
+	// `--profile=quick|full` is ours, not google/benchmark's: drop it from the
+	// argv that Initialize() sees.  full=100 repetitions makes P99 meaningful;
+	// quick=9 keeps the run short and reports P95/P99 as "n/a".
+	//
+	// Arguments are copied into `args` and the char* array points into those
+	// strings; Initialize() may reorder the array but never edits the text, so
+	// this avoids casting away const from a `const char*[]`.
+	vec<str> args;
+	args.reserve(static_cast<std::size_t>(argc) + 4);
+	args.emplace_back(argv[0]);
 	for (int i = 1; i < argc; ++i) {
 		str_vw arg = argv[i];
+		constexpr str_vw profile_prefix = "--profile=";
+		if (arg.starts_with(profile_prefix)) {
+			profile = str(arg.substr(profile_prefix.size()));
+			if (profile != "quick" && profile != "full") {
+				std::cerr << "unknown --profile value: " << profile
+						  << " (expected quick or full)\n";
+				return 1;
+			}
+			continue;
+		}
+		constexpr str_vw preset_prefix = "--bench-preset=";
+		if (arg.starts_with(preset_prefix)) {
+			preset = str(arg.substr(preset_prefix.size()));
+			continue;
+		}
+		if (arg.starts_with("--benchmark_list_tests"))
+			list_only = true;
 		if (arg.starts_with("--benchmark_repetitions"))
 			has_repetitions = true;
 		if (arg.starts_with("--benchmark_enable_random_interleaving"))
 			has_interleaving = true;
-		if (arg.starts_with("--benchmark_min_time"))
-			has_min_time = true;
 		constexpr str_vw out_prefix = "--benchmark_out=";
 		if (arg.starts_with(out_prefix)) {
 			out_path = str(arg.substr(out_prefix.size()));
+			// Drop the original; a single normalized flag is appended below.
+			continue;
 		}
+		args.emplace_back(arg);
 	}
 
-	vec<const char *> new_argv(argv, argv + argc);
 	if (!has_repetitions) {
-		new_argv.push_back("--benchmark_repetitions=9");
+		args.emplace_back(profile == "full" ? "--benchmark_repetitions=100"
+											: "--benchmark_repetitions=9");
 	}
 	if (!has_interleaving) {
-		new_argv.push_back("--benchmark_enable_random_interleaving=true");
-	}
-	if (!has_min_time) {
-		new_argv.push_back("--benchmark_min_time=0.1s");
+		args.emplace_back("--benchmark_enable_random_interleaving=true");
 	}
 
 	// RunSpecifiedBenchmarks(display, file) requires the library's
 	// --benchmark_out flag to be present even though we supply our own
 	// JSONReporter writing to the same path.
-	str out_flag = "--benchmark_out=" + out_path;
-	new_argv.push_back(out_flag.c_str());
+	args.push_back("--benchmark_out=" + out_path);
+
+	// `args` is not modified after this point, so the string buffers stay put.
+	vec<char *> new_argv;
+	new_argv.reserve(args.size());
+	for (auto &arg : args) {
+		new_argv.push_back(arg.data());
+	}
 
 	int new_argc = static_cast<int>(new_argv.size());
-	char **new_argv_ptr = const_cast<char **>(new_argv.data());
+	char **new_argv_ptr = new_argv.data();
 
 	benchmark::Initialize(&new_argc, new_argv_ptr);
 
@@ -804,6 +1482,11 @@ auto main(int argc, char **argv) -> int {
 		return 1;
 	}
 
+#if BENCH_COUNT_ALLOCS
+	CountingMemoryManager memory_manager;
+	benchmark::RegisterMemoryManager(&memory_manager);
+#endif
+
 	CompactReporter compact;
 	benchmark::JSONReporter json;
 	json.SetOutputStream(&json_out);
@@ -814,5 +1497,26 @@ auto main(int argc, char **argv) -> int {
 
 	std::cout << "JSON written to " << out_path << '\n';
 	benchmark::Shutdown();
+
+	const i64 peak_rss_kb = process_peak_rss_kb();
+	if (peak_rss_kb >= 0) {
+		std::cout << "# process peak RSS: " << peak_rss_kb << " KiB\n";
+	}
+
+	// Turn the JSON into a Markdown log automatically.  `--benchmark_list_tests`
+	// never runs anything, so it must not overwrite a real report.
+	if (!list_only) {
+		std::error_code ec;
+		const auto json_size = std::filesystem::file_size(out_path, ec);
+		if (!ec && json_size > 0) {
+			str exe_path = argv[0];
+			std::error_code exe_ec;
+			const auto absolute = std::filesystem::absolute(argv[0], exe_ec);
+			if (!exe_ec) {
+				exe_path = absolute.string();
+			}
+			run_report(out_path, preset, profile, exe_path, peak_rss_kb);
+		}
+	}
 	return 0;
 }

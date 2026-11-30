@@ -20,6 +20,7 @@ project(
 # revisions as the CMake and Bazel builds through subprojects/*.wrap.
 
 cpp = meson.get_compiler('cpp')
+fs = import('fs')
 
 # CMake applies warnings to the project targets only, never to absl/benchmark.
 # add_project_arguments() has the same scope: subprojects are unaffected.
@@ -112,12 +113,34 @@ executable(
   install: false,
 )
 
+bench_cpp_args = []
+if get_option('bench_count_allocs')
+  bench_cpp_args += '-DBENCH_COUNT_ALLOCS=1'
+endif
+if cpp.get_argument_syntax() != 'msvc'
+  # Emits benchmark.cpp.su for the static peak-stack report.  MSVC has no
+  # equivalent, so the report script reports "n/a" there.
+  bench_cpp_args += '-fstack-usage'
+endif
+
+bench_cpp_args += [
+  '-DBENCH_PRESET_NAME="' + fs.name(meson.project_build_root()) + '"',
+  '-DBENCH_REPORT_SCRIPT="' + join_paths(
+    meson.project_source_root(), 'scripts', 'benchmark_report.py',
+  ) + '"',
+]
+bench_python = find_program('python3', 'python', required: false)
+if bench_python.found()
+  bench_cpp_args += '-DBENCH_PYTHON="' + bench_python.full_path() + '"'
+endif
+
 executable(
   'ConcurrentBench',
   'benchmark/benchmark.cpp',
   include_directories: bench_inc,
   dependencies: deps_bench,
   link_args: exe_link_args,
+  cpp_args: bench_cpp_args,
   install: false,
 )
 

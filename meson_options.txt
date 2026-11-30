@@ -1,0 +1,6 @@
+option(
+  'bench_count_allocs',
+  type: 'boolean',
+  value: false,
+  description: 'Replace the global allocator to report heap volume/count (disturbs timing)',
+)
